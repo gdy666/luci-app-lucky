@@ -95,9 +95,11 @@ try:
         if command('pidof lucky', check=False).strip(): break
         time.sleep(.2)
     assert command('pidof lucky').strip() != old_pid, 'backup must stop and resume Lucky'
+    migrated = command('test -f ' + conf + '/admin.toml && echo yes', check=False).strip() == b'yes'
     data = command('cat /tmp/lucky-luci-backup/' + token + '/backup.zip')
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         assert z.testzip() is None
+        assert not any(name.startswith(('admin.toml', '.admin')) for name in z.namelist())
         assert z.comment == b'LUCI-LUCKY-DIRECTORY-BACKUP:1'
         for name, content in samples.items(): assert z.read(name) == content
         assert 'nested/empty/' in z.namelist()
@@ -106,6 +108,11 @@ try:
     print('PASS: running service stopped/resumed; standard ZIP CRC, binary, hidden, Unicode, empty directories and modes')
 
     command('/etc/init.d/lucky stop')
+    if migrated:
+        original_access = json.loads(command('/usr/bin/lucky -baseConfInfo -cd ' + conf))
+        assert backed_up['lucky_base.lkcf'] != command('cat ' + conf + '/lucky_base.lkcf')
+        put(conf + '/admin.toml.example', b'# local draft')
+        command('chmod 600 ' + conf + '/admin.toml.example')
     put(conf + '/binary.bin', b'mutated')
     put(conf + '/stale.bin', b'must disappear')
     restore = prepare(); upload(restore, data)
@@ -115,9 +122,15 @@ try:
     assert not command('test -e /tmp/lucky_base_info && echo exists', check=False)
     assert not command('pidof lucky', check=False).strip(), 'stopped service must remain stopped'
     assert command('test ! -e ' + conf + '/stale.bin') == b''
-    for name, content in backed_up.items(): assert command('cat ' + shlex.quote(conf + '/' + name)) == content, name
+    for name, content in backed_up.items():
+        if migrated and name == 'lucky_base.lkcf':
+            assert json.loads(command('/usr/bin/lucky -baseConfInfo -cd ' + conf)) == original_access
+            assert json.loads(command('/usr/bin/lucky -adminCheck -cd ' + conf))['valid']
+            assert command('cat ' + conf + '/admin.toml.example') == b'# local draft'
+        else:
+            assert command('cat ' + shlex.quote(conf + '/' + name)) == content, name
     assert command('lua -e ' + shlex.quote('print(require("nixio.fs").stat("' + conf + '/script.sh").modedec)')).strip() == b'750'
-    print('PASS: full replacement removes stale files and restores every byte; stopped service stays stopped')
+    print('PASS: stale files removed, business files restored and local administrator access preserved; service stays stopped')
 
     command('/etc/init.d/lucky start'); time.sleep(1)
     pid = command('pidof lucky').strip()
@@ -131,6 +144,8 @@ try:
         'module ZIP': archive([('base.lkcf', b'not a directory backup', 0o100600)], b''),
         'traversal': archive([('../escape', b'bad', 0o100600)]),
         'absolute path': archive([('/tmp/escape', b'bad', 0o100600)]),
+        'administrator draft': archive([('admin.toml.example', b'foreign', 0o100600)]),
+        'administrator ownership': archive([('.admin.example.owner', b'foreign', 0o100600)]),
         'symlink': archive([('link', b'/etc/passwd', 0o120777)]),
         'duplicate': archive([('same', b'one', 0o100600), ('same', b'two', 0o100600)]),
         'file parent': archive([('dir', b'file', 0o100600), ('dir/file', b'child', 0o100600)]),

@@ -30,7 +30,8 @@ try:
  cmd('uci set lucky.@lucky[0].configdir='+shlex.quote(directory)+'; uci commit lucky')
  t=opening('localips');saving(t,'10.0.0.0/8\n2001:db8::/32\n192.168.2.1\n')
  assert cmd('cat '+directory+'/localips')==b'10.0.0.0/8\n2001:db8::/32\n192.168.2.1\n'
- for bad in ['example.com','1.2.3.999','192.168.001.1','10.0.0.0/33','::1/129','# unsupported comment','1.2.3.4:80']:
+ t=opening('localips');saving(t,'@default\n# custom subnet\n2001:db8::/64 # LAN\n')
+ for bad in ['example.com','1.2.3.999','192.168.001.1','10.0.0.0/33','::1/129','@unknown','1.2.3.4:80']:
   t=opening('localips');saving(t,bad,False)
  t=opening('localips');put(directory+'/localips',b'external edit');saving(t,'10.0.0.0/8',False)
  cmd('rm '+directory+'/localips; ln -s /etc/passwd '+directory+'/localips');call('rules-localips',ok=False);cmd('rm '+directory+'/localips')

@@ -102,6 +102,17 @@ reject("rpc", { csrf = "csrf", command = "/usr/libexec/lucky-backup", args = { "
 result = run("rpc", { csrf = "csrf", command = "/usr/libexec/lucky-backup", args = { "core-base" } })
 expect(status == 200 and result.code == 0 and #calls == 1, "cached base configuration is available through legacy LuCI")
 reject("rpc", { csrf = "csrf", command = "/usr/libexec/lucky-backup", args = { "core-base", "/other/path" } }, 400)
+local setup = { csrf = "csrf", command = "/usr/libexec/lucky-backup", args = { "setup-code" } }
+result = run("rpc", setup)
+expect(status == 200 and result.code == 0 and #calls == 1, "root may explicitly request the setup code")
+ctx.authuser = "guest"
+reject("rpc", setup, 403)
+ctx.authuser = "root"
+reject("rpc", setup, 405, nil, { REQUEST_METHOD = "GET" })
+setup.csrf = "invalid"
+reject("rpc", setup, 403)
+setup.csrf, setup.args[2] = "csrf", "/other/file"
+reject("rpc", setup, 400)
 for _, args in ipairs({ { "base-invalidate" }, { "set-port", "16601" }, { "set-safe-url", "/new" }, { "set-internet", "false" }, { "reset-auth" } }) do
 	result = run("rpc", { csrf = "csrf", command = "/usr/libexec/lucky-backup", args = args })
 	expect(status == 200 and result.code == 0 and #calls == 1, "configuration writers use the cache-aware helper")

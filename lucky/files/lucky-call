@@ -37,11 +37,158 @@ set_conf() {
 	local dir
 	dir="$(config_dir)" || exit $?
 	require_program
+	verify_config_files "$dir"
+	if [ -e "$dir/admin.toml" ]; then
+		supports_admin_file || fail "This core cannot update the administrator configuration"
+	fi
 	if [ -n "$value" ]; then
 		"$PROG" -setconf -key "$key" -value "$value" -cd "$dir"
 	else
 		"$PROG" -setconf -key "$key" -cd "$dir"
 	fi
+}
+
+# Only a core with the atomic writer may touch a migrated directory.
+verify_config_files() {
+	local dir="$1" path
+	[ -d "$dir" ] && [ "$(readlink -f "$dir")" = "${dir%/}" ] || fail "Unsafe configuration directory"
+	for path in "$dir/lucky_base.lkcf" "$dir/admin.toml"; do
+		[ ! -L "$path" ] || fail "A configuration file is a link"
+		[ -e "$path" ] || continue
+		[ -f "$path" ] && [ "$(stat -c '%h:%u' "$path")" = 1:0 ] || fail "Unsafe configuration file"
+	done
+	if [ ! -e "$dir/admin.toml" ]; then
+		for path in "$dir"/.admin.* "$dir"/.admin-* "$dir"/admin.toml.*; do
+			if [ -e "$path" ] || [ -L "$path" ]; then
+				fail "Restore the missing admin.toml before changing or reading this configuration"
+			fi
+		done
+	fi
+}
+
+supports_admin_file() {
+	local usage
+	usage="$("$PROG" -help 2>&1)" || fail "Cannot identify the installed Lucky core"
+	if printf '%s\n' "$usage" | grep -Eq '^[[:space:]]*-adminCheck([[:space:]]|$)'; then
+		return 0
+	fi
+	if printf '%s\n' "$usage" | grep -Eq '^[[:space:]]*-(adminBackupBase|adminExportLegacy|adminHash|rebuildAdminFile|rRestoreAdminFile)([[:space:]]|$)'; then
+		fail "Cannot confirm administrator configuration support"
+	fi
+	printf '%s\n' "$usage" | grep -Eq '^[[:space:]]*-setconf([[:space:]]|$)' &&
+		printf '%s\n' "$usage" | grep -Eq '^[[:space:]]*-baseConfInfo([[:space:]]|$)' ||
+		fail "Cannot confirm legacy Lucky compatibility"
+	return 1
+}
+
+# The base package can be installed without LuCI. Never print a legacy
+# core's unfiltered output, even when the locked query helper is unavailable.
+standalone_base() {
+	local dir tmp result port safe internet
+	dir="$(config_dir)" || exit $?
+	require_program
+	verify_config_files "$dir"
+	[ -s "$dir/lucky_base.lkcf" ] && [ ! -e "$dir/.admin.commit" ] || fail "Base configuration unavailable"
+	umask 077
+	tmp="$(mktemp -d /tmp/lucky-read.XXXXXXXX)" || fail "Cannot create the snapshot"
+	trap 'rm -rf "$tmp"' EXIT
+	trap 'exit 1' HUP INT TERM
+	cat "$dir/lucky_base.lkcf" > "$tmp/lucky_base.lkcf" || fail "Cannot copy the base configuration"
+	if [ -e "$dir/admin.toml" ]; then
+		supports_admin_file && [ "$(stat -c '%a' "$dir/admin.toml")" = 600 ] &&
+			cat "$dir/admin.toml" > "$tmp/admin.toml" &&
+			"$PROG" -adminCheck -cd "$tmp" > /dev/null 2>&1 || fail "Cannot verify the administrator configuration"
+	fi
+	[ ! -e "$dir/.admin.commit" ] && cmp -s "$dir/lucky_base.lkcf" "$tmp/lucky_base.lkcf" || fail "Base configuration changed"
+	if [ -e "$dir/admin.toml" ] || [ -e "$tmp/admin.toml" ]; then
+		cmp -s "$dir/admin.toml" "$tmp/admin.toml" || fail "Administrator configuration changed"
+	fi
+	result="$("$PROG" -baseConfInfo -cd "$tmp" 2> /dev/null)" || fail "Cannot query the base configuration"
+	. /usr/share/libubox/jshn.sh
+	json_load "$result" 2> /dev/null && json_select BaseConfigure || fail "Invalid base configuration response"
+	json_get_var port AdminWebListenPort
+	json_get_var safe SafeURL
+	json_get_var internet AllowInternetaccess
+	case "$port" in *[!0-9]* | '') fail "Invalid base configuration response" ;; esac
+	json_init
+	json_add_object BaseConfigure
+	json_add_int AdminWebListenPort "$port"
+	json_add_string SafeURL "$safe"
+	case "$internet" in 0 | 1) json_add_boolean AllowInternetaccess "$internet" ;; esac
+	json_close_object
+	json_dump
+}
+
+# Commit a legacy update by replacing one file. A failed command can only
+# have touched the private staging directory, never the live configuration.
+legacy_reset() {
+	local base="$dir/lucky_base.lkcf" staged
+	[ -s "$base" ] || fail "Initialize the old Lucky configuration before resetting credentials"
+	staging="$(mktemp -d "$dir/.lucky-reset.XXXXXXXX")" || fail "Cannot stage credentials"
+	staged="$staging/lucky_base.lkcf"
+	cat "$base" > "$staging/original" && cat "$staging/original" > "$staged" || fail "Cannot copy the configuration"
+	"$PROG" -cd "$staging" -setconf -key AllowInternetaccess -value false > /dev/null 2>&1 &&
+		"$PROG" -cd "$staging" -setconf -key AdminAccount -value admin > /dev/null 2>&1 &&
+		"$PROG" -cd "$staging" -setconf -key AdminPassword -value "$password" > /dev/null 2>&1 ||
+		fail "Legacy credential reset failed; the original configuration was not changed"
+	verify_config_files "$staging"
+	verify_config_files "$dir"
+	[ -s "$staged" ] && [ ! -e "$staging/admin.toml" ] && [ ! -e "$dir/admin.toml" ] &&
+		cmp -s "$base" "$staging/original" && ! cmp -s "$staged" "$staging/original" && chmod 600 "$staged" &&
+		mv -f "$staged" "$base" || fail "Unable to commit the legacy reset"
+}
+
+finish_reset() {
+	[ -z "$staging" ] || rm -rf "$staging"
+	rmdir "$RESET_LOCK_DIR" 2> /dev/null
+	if [ "$restart" = yes ]; then
+		"$INIT" restart > /dev/null 2>&1 || echo "Lucky could not restart" >&2
+	fi
+}
+
+reset_access() {
+	local action="$1" modern=false password enabled restarted
+	dir="$(config_dir)" || exit $?
+	verify_config_files "$dir"
+	require_program
+	umask 077
+	mkdir "$RESET_LOCK_DIR" 2> /dev/null || fail "Another credential reset is already running"
+	staging=
+	restart=no
+	trap finish_reset EXIT
+	trap 'exit 1' HUP INT TERM
+	if [ "${LUCKY_RESET_MANAGED:-}" != 1 ]; then
+		"$INIT" stop > /dev/null || fail "Unable to stop Lucky"
+		restart=yes
+	fi
+	if supports_admin_file; then
+		modern=true
+	elif [ -e "$dir/admin.toml" ]; then
+		fail "This core cannot update the administrator configuration"
+	fi
+	if [ "$action" = enable-password ]; then
+		[ "$modern" = true ] && [ -f "$dir/admin.toml" ] || fail "Update Lucky before enabling password login"
+		"$PROG" -cd "$dir" -setconf -key PasswordLogin -value true > /dev/null 2>&1 || fail "Unable to enable password login"
+		"$PROG" -adminCheck -cd "$dir" 2> /dev/null | jsonfilter -e '@.passwordLogin' | grep -qx true || fail "Cannot verify password login"
+		return 0
+	fi
+	password="$(dd if=/dev/urandom bs=12 count=1 2> /dev/null | hexdump -v -e '1/1 "%02x"')"
+	[ "${#password}" -eq 24 ] || fail "Unable to generate a secure password"
+	enabled=null
+	if [ "$modern" = true ]; then
+		printf '%s\n' "$password" | "$PROG" -cd "$dir" -setconf -key ResetAdminLocal > /dev/null 2>&1 ||
+			fail "Unable to reset credentials. Check the administrator configuration and core version"
+		enabled="$("$PROG" -adminCheck -cd "$dir" 2> /dev/null | jsonfilter -e '@.passwordLogin')"
+		case "$enabled" in true | false) ;; *) enabled=null ;; esac
+	else
+		legacy_reset
+	fi
+	restarted=true
+	if [ "$restart" = yes ]; then
+		restart=no
+		"$INIT" restart > /dev/null 2>&1 || restarted=false
+	fi
+	printf '{"account":"admin","password":"%s","restarted":%s,"passwordLogin":%s}\n' "$password" "$restarted" "$enabled"
 }
 
 service_action() {
@@ -65,9 +212,10 @@ info)
 	;;
 base)
 	[ "$#" -eq 1 ] || fail "Usage: lucky-call base" 2
-	dir="$(config_dir)" || exit $?
-	require_program
-	exec "$PROG" -baseConfInfo -cd "$dir"
+	if [ -x /usr/libexec/lucky-backup ]; then
+		exec /usr/libexec/lucky-backup core-base
+	fi
+	standalone_base
 	;;
 status)
 	[ "$#" -eq 1 ] || fail "Usage: lucky-call status" 2
@@ -106,22 +254,9 @@ set-internet)
 	case "$2" in true | false) ;; *) fail "Internet access must be true or false" 2 ;; esac
 	set_conf AllowInternetaccess "$2"
 	;;
-reset-auth)
-	[ "$#" -eq 1 ] || fail "Usage: lucky-call reset-auth" 2
-	mkdir "$RESET_LOCK_DIR" 2> /dev/null || fail "Another credential reset is already running"
-	trap 'rmdir "$RESET_LOCK_DIR" 2>/dev/null' EXIT HUP INT TERM
-	password="$(dd if=/dev/urandom bs=12 count=1 2> /dev/null | hexdump -v -e '1/1 "%02x"')"
-	[ "${#password}" -eq 24 ] || fail "Unable to generate a secure password"
-	set_conf AllowInternetaccess false > /dev/null || fail "Unable to disable Internet access before resetting credentials"
-	"$INIT" stop || fail "Unable to stop Lucky before resetting credentials"
-	set_conf AdminAccount admin > /dev/null || fail "Unable to reset the admin account"
-	set_conf AdminPassword "$password" > /dev/null || fail "The account changed, but the password update failed"
-	if "$INIT" restart; then
-		restarted=true
-	else
-		restarted=false
-	fi
-	printf '{"account":"admin","password":"%s","restarted":%s}\n' "$password" "$restarted"
+reset-auth | enable-password)
+	[ "$#" -eq 1 ] || fail "Usage: lucky-call reset-auth|enable-password" 2
+	reset_access "$1"
 	;;
 *)
 	fail "Unsupported Lucky operation" 2

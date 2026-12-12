@@ -30,6 +30,8 @@ python3 scripts/check-po.py luci-app-lucky/po/zh_Hans/lucky.po \
   luci-app-lucky/root/usr/lib/lua/luci/view/lucky/legacy.htm
 lua5.1 scripts/test-lucky-controller.lua
 lua5.1 scripts/test-lucky-legacy.lua
+lua5.1 scripts/test-lucky-setup.lua
+node scripts/test-lucky-view.js
 python3 scripts/check-build-matrix.py scripts/build-matrix.json
 python3 scripts/check-sdk-tags.py scripts/build-matrix.json \
   --apk-version 25.12.5 --ipk-version 24.10.8

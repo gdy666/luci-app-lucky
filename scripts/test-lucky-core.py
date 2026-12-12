@@ -15,7 +15,7 @@ def put(path,b):
 def call(op,t=None,ok=True):
  r=json.loads(cmd('/usr/libexec/lucky-backup '+op+(' '+t if t else '')));assert r['ok']==ok,r;return r
 root=Path(__file__).resolve().parent.parent
-for name in ['root/usr/libexec/lucky-backup','root/usr/lib/lua/luci/lucky_core.lua']:
+for name in ['root/usr/libexec/lucky-backup','root/usr/lib/lua/luci/lucky_core.lua','root/usr/lib/lua/luci/lucky_archive.lua']:
  put('/'+name.removeprefix('root/'),(root/'luci-app-lucky'/name).read_bytes())
 cmd('chmod 755 /usr/libexec/lucky-backup')
 core=cmd('cat /usr/bin/lucky');original_uci=cmd('cat /etc/config/lucky');was_running=bool(cmd('pidof lucky',False).strip());tokens=[]

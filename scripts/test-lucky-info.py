@@ -101,7 +101,7 @@ def wait_started():
 
 
 try:
-    for name in ('root/usr/lib/lua/luci/lucky_core.lua', 'root/usr/libexec/lucky-backup'):
+    for name in ('root/usr/lib/lua/luci/lucky_core.lua', 'root/usr/lib/lua/luci/lucky_archive.lua', 'root/usr/libexec/lucky-backup'):
         target = '/' + name.removeprefix('root/')
         originals[target] = command('cat ' + shlex.quote(target))
         put(target, (root / 'luci-app-lucky' / name).read_bytes().replace(b'\r\n', b'\n'),

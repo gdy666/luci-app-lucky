@@ -58,6 +58,10 @@ function fixture(storage) {
 						if (context.coreReply !== undefined) { resolve(context.coreReply); return; }
 						resolve({ code: 0, stdout: JSON.stringify({ ok: true, status: context.coreStatus || 'ready', info: context.cachedInfo, base: context.cachedBase, available_memory_kib: context.availableMemory === undefined ? 512 * 1024 : context.availableMemory }) }); return;
 					}
+					if (args[0] === 'setup-code') {
+						assert.equal(command, '/usr/libexec/lucky-backup');
+						assert.equal(args.length, 1, 'setup never accepts a path or secret');
+					}
 					if (/^(core-(info|base)|base-invalidate|set-port|set-safe-url|set-internet|reset-auth)$/.test(args[0]))
 						assert.equal(command, '/usr/libexec/lucky-backup', 'cache-sensitive operations must use the locked backend helper');
 					assert.ok(!/^(set-port|set-safe-url|set-internet|reset-auth)$/.test(args[0]), 'stop/write/restart must bypass the RPC deadline');
@@ -110,6 +114,50 @@ const watchdog = setTimeout(() => { console.error('FAIL: unresolved RPC in front
 		assert.equal(fallback.nodes['lucky-page']['data-layout'], 'stacked', 'blocked storage must not prevent switching');
 	}
 	console.log('PASS: layout preference persists, preserves tabs and edits, and works without browser storage or RPC');
+
+	for (const permission of [false, true]) {
+		const setup = fixture(storage);
+		setup.context.L.hasViewPermission = () => permission;
+		setup.context.coreReply = {code:0,stdout:JSON.stringify({
+			ok:true, status:'ready', setupPending:true, info:{Version:'test'},
+			base:{BaseConfigure:{AdminWebListenPort:16601,SafeURL:'/setup'}}
+		})};
+		let contents, closed = 0;
+		setup.context.ui.showModal = (_, value) => { contents = value; };
+		setup.context.ui.hideModal = () => { closed++; };
+		await setup.view.render();
+		const loading = setup.timers[0]();
+		reply(setup, 'status', 'true'); reply(setup, 'arch', 'x86_64'); await loading;
+		const show = setup.nodes['lucky-setup-code'];
+		assert.equal(show.hidden, !permission);
+		assert.equal(setup.calls['setup-code'], undefined, 'status must not request a secret');
+		if (!permission) {
+			await show.click(); assert.equal(setup.calls['setup-code'], undefined); continue;
+		}
+		const secret = 'd'.repeat(32);
+		const reading = show.click();
+		assert.equal(show.disabled, true);
+		reply(setup, 'setup-code', {ok:true,setupCode:secret}); await reading;
+		const value = setup.nodes['lucky-setup-value'];
+		assert.equal(value.value, secret);
+		assert.ok(!setup.nodes['lucky-admin-link'].href.includes(secret));
+		assert.ok(!Array.from(preferences.values()).includes(secret));
+		let selected = false;
+		value.focus = () => {}; value.select = () => { selected = true; };
+		const copy = contents[3].textContent[0].click;
+		await copy(); assert.equal(selected,true);
+		let copied;
+		setup.context.navigator = {clipboard:{writeText: async text => {copied=text;}}};
+		await copy(); assert.equal(copied,secret);
+		setup.timers.at(-1)(); assert.equal(value.value, ''); assert.equal(closed,1);
+		const denied = show.click();
+		setup.calls['setup-code'].reject(new Error(secret)); await denied;
+		assert.ok(!JSON.stringify(setup.notices).includes(secret), 'helper error leaked a credential');
+		const malformed = show.click();
+		reply(setup, 'setup-code', {ok:true,setupCode:secret+'x'}); await malformed;
+		assert.equal(value.value,'');
+	}
+	console.log('PASS: setup code uses explicit writable action, manual copy and automatic redaction');
 
 	const f = fixture();
 	await f.view.render();
@@ -649,6 +697,24 @@ const watchdog = setTimeout(() => { console.error('FAIL: unresolved RPC in front
 		assert.equal(edit.nodes['lucky-safe-url'].value, '/normalized', 'show the entry the core actually saved');
 		assert.equal(edit.calls['core-info'], undefined, 'setting writes must retain the version cache');
 	}
+	{
+		const edit = fixture();
+		edit.context.cachedInfo = {Version:'3.4.0',Date:'cached'};
+		edit.context.cachedBase = {passwordLogin:false, BaseConfigure:{AdminWebListenPort:16601,SafeURL:'/local'}};
+		await edit.view.render(); const initial = edit.timers[0]();
+		reply(edit, 'status', 'true'); reply(edit, 'arch', 'arm64'); await initial;
+		assert.equal(edit.nodes['lucky-enable-password'].hidden, false);
+		edit.context.window.confirm = () => false;
+		edit.nodes['lucky-enable-password'].click();
+		assert.equal(edit.calls['enable-password'], undefined);
+		edit.context.window.confirm = () => true;
+		edit.nodes['lucky-enable-password'].click();
+		assert.equal(JSON.stringify(edit.calls['enable-password'].args), '["enable-password"]');
+		edit.context.cachedBase.passwordLogin = true;
+		reply(edit, 'enable-password', {ok:true, stdout:''}); await flush();
+		reply(edit, 'status','true'); reply(edit, 'arch','arm64'); await flush();
+		assert.equal(edit.nodes['lucky-enable-password'].hidden, true);
+	}
 	for (const restarted of [false, true]) {
 		const reset = fixture();
 		reset.context.cachedInfo = {Version:'3.3.3',Date:'cached'};
@@ -659,11 +725,12 @@ const watchdog = setTimeout(() => { console.error('FAIL: unresolved RPC in front
 		reset.context.ui.showModal = (title, children) => { modal = {title, children}; };
 		reset.nodes['lucky-reset-auth'].click();
 		reply(reset, 'reset-auth', {
-			ok:true, stdout:JSON.stringify({account:'admin',password:'a'.repeat(24),restarted}),
+			ok:true, stdout:JSON.stringify({account:'admin',password:'a'.repeat(24),restarted,passwordLogin:false}),
 			warning:'Lucky could not restart; start it manually'
 		}); await flush();
 		assert.equal(modal.title, 'Admin credentials reset', 'a recovery warning must not discard the changed credentials');
 		assert.match(JSON.stringify(modal.children), /a{24}/);
+		assert.match(JSON.stringify(modal.children), /Password sign-in is disabled/);
 		assert.match(JSON.stringify(modal.children), /Restart it manually after saving this password/);
 		reply(reset, 'status', 'false'); reply(reset, 'arch', 'arm64'); await flush();
 		assert.equal(reset.nodes['lucky-admin-link'].href, undefined);
