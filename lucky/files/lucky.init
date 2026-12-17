@@ -25,6 +25,16 @@ validate_config_dir() {
 	return 1
 }
 
+fix_config_perms() {
+	local dir="$1" f
+	[ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+	chmod 700 "$dir" 2>/dev/null
+	for f in "$dir"/* "$dir"/.*; do
+		case "${f##*/}" in . | ..) continue ;; esac
+		[ -f "$f" ] && [ ! -L "$f" ] && chmod 600 "$f" 2>/dev/null
+	done
+}
+
 start_instance() {
 	local section="$1"
 	local enabled config_dir logger_enabled marker usage
@@ -37,6 +47,8 @@ start_instance() {
 	validate_config_dir "$config_dir" || return 1
 	umask 077
 	mkdir -p "$config_dir" || return 1
+	fix_config_perms "$config_dir"
+
 	if [ -L "$config_dir/admin.toml" ] || [ -L "$config_dir/lucky_base.lkcf" ]; then
 		logger -t lucky -p daemon.err "Cannot safely load administrator configuration. Check the core version and file type."
 		return 1
@@ -53,12 +65,19 @@ start_instance() {
 	done
 
 	procd_open_instance "$section"
-	procd_set_param command "$PROG" -cd "$config_dir"
+	procd_set_param command /bin/sh -c 'umask 077; exec "$1" -cd "$2"' _ "$PROG" "$config_dir"
 	procd_set_param respawn 3600 5 5
 	procd_set_param stderr 1
 	[ "$logger_enabled" -eq 1 ] && procd_set_param stdout 1
 	procd_set_param file /etc/config/lucky
 	procd_close_instance
+
+	(
+		sleep 2
+		[ ! -e "$STOP_MARKER" ] && fix_config_perms "$config_dir"
+		sleep 3
+		[ ! -e "$STOP_MARKER" ] && fix_config_perms "$config_dir"
+	) </dev/null >/dev/null 2>&1 &
 }
 
 start_service() {
@@ -73,6 +92,10 @@ stop_service() {
 	# Write before stopping: maintenance must never race with a cron recovery.
 	umask 077
 	: > "$STOP_MARKER"
+	local config_dir
+	config_load lucky
+	config_get config_dir "@lucky[0]" configdir "$DEFAULT_CONFIG_DIR"
+	validate_config_dir "$config_dir" && fix_config_perms "$config_dir"
 }
 
 watchdog() {
