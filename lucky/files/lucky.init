@@ -27,6 +27,7 @@ validate_config_dir() {
 
 fix_config_perms() {
 	local dir="$1" f
+	[ -f /etc/config/lucky ] && [ ! -L /etc/config/lucky ] && chmod 600 /etc/config/lucky 2>/dev/null
 	[ -d "$dir" ] && [ ! -L "$dir" ] || return 0
 	chmod 700 "$dir" 2>/dev/null
 	for f in "$dir"/* "$dir"/.*; do
@@ -37,7 +38,7 @@ fix_config_perms() {
 
 start_instance() {
 	local section="$1"
-	local enabled config_dir logger_enabled marker usage
+	local enabled config_dir logger_enabled marker usage retry is_first_init
 
 	config_get_bool enabled "$section" enabled 0
 	[ "$enabled" -eq 1 ] || return 0
@@ -46,6 +47,14 @@ start_instance() {
 	config_get_bool logger_enabled "$section" logger 1
 	validate_config_dir "$config_dir" || return 1
 	umask 077
+
+	# 等待存储挂载就绪（防止固件首次升级/复位启动时 OverlayFS 尚未完全挂载）
+	retry=0
+	while [ ! -d "/etc/config" ] && [ "$retry" -lt 10 ]; do
+		sleep 1
+		retry=$((retry + 1))
+	done
+
 	mkdir -p "$config_dir" || return 1
 	fix_config_perms "$config_dir"
 
@@ -64,6 +73,10 @@ start_instance() {
 		break
 	done
 
+	# 记录启动前是否尚未生成核心配置文件
+	is_first_init=0
+	[ ! -f "$config_dir/lucky_base.lkcf" ] && is_first_init=1
+
 	procd_open_instance "$section"
 	procd_set_param command /bin/sh -c 'umask 077; exec "$1" -cd "$2"' _ "$PROG" "$config_dir"
 	procd_set_param respawn 3600 5 5
@@ -72,12 +85,15 @@ start_instance() {
 	procd_set_param file /etc/config/lucky
 	procd_close_instance
 
-	(
-		sleep 2
+	# 仅在首次初始化生成配置时才进行同步等待与后台兜底，日常重启零延迟
+	if [ "$is_first_init" -eq 1 ]; then
+		sleep 1
 		[ ! -e "$STOP_MARKER" ] && fix_config_perms "$config_dir"
-		sleep 3
-		[ ! -e "$STOP_MARKER" ] && fix_config_perms "$config_dir"
-	) </dev/null >/dev/null 2>&1 &
+		(
+			sleep 2
+			[ ! -e "$STOP_MARKER" ] && fix_config_perms "$config_dir"
+		) </dev/null >/dev/null 2>&1 &
+	fi
 }
 
 start_service() {
