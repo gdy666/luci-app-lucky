@@ -25,9 +25,20 @@ validate_config_dir() {
 	return 1
 }
 
+fix_config_perms() {
+	local dir="$1" f
+	[ -f /etc/config/lucky ] && [ ! -L /etc/config/lucky ] && chmod 600 /etc/config/lucky 2>/dev/null
+	[ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+	chmod 700 "$dir" 2>/dev/null
+	for f in "$dir"/* "$dir"/.*; do
+		case "${f##*/}" in . | ..) continue ;; esac
+		[ -f "$f" ] && [ ! -L "$f" ] && chmod 600 "$f" 2>/dev/null
+	done
+}
+
 start_instance() {
 	local section="$1"
-	local enabled config_dir logger_enabled marker usage
+	local enabled config_dir logger_enabled marker usage retry
 
 	config_get_bool enabled "$section" enabled 0
 	[ "$enabled" -eq 1 ] || return 0
@@ -36,7 +47,17 @@ start_instance() {
 	config_get_bool logger_enabled "$section" logger 1
 	validate_config_dir "$config_dir" || return 1
 	umask 077
+
+	# 等待存储挂载就绪（防止固件首次升级/复位启动时 OverlayFS 尚未完全挂载）
+	retry=0
+	while [ ! -d "/etc/config" ] && [ "$retry" -lt 10 ]; do
+		sleep 1
+		retry=$((retry + 1))
+	done
+
 	mkdir -p "$config_dir" || return 1
+	fix_config_perms "$config_dir"
+
 	if [ -L "$config_dir/admin.toml" ] || [ -L "$config_dir/lucky_base.lkcf" ]; then
 		logger -t lucky -p daemon.err "Cannot safely load administrator configuration. Check the core version and file type."
 		return 1
@@ -53,7 +74,25 @@ start_instance() {
 	done
 
 	procd_open_instance "$section"
-	procd_set_param command "$PROG" -cd "$config_dir"
+	procd_set_param command /bin/sh -c '
+		umask 077
+		prog="$1"
+		dir="$2"
+		"$prog" -cd "$dir" &
+		pid=$!
+		trap "kill -TERM $pid 2>/dev/null; wait $pid" TERM INT
+		i=0
+		while [ "$i" -lt 30 ] && kill -0 "$pid" 2>/dev/null; do
+			chmod 700 "$dir" 2>/dev/null
+			for f in "$dir"/* "$dir"/.*; do
+				case "${f##*/}" in . | ..) continue ;; esac
+				[ -f "$f" ] && [ ! -L "$f" ] && chmod 600 "$f" 2>/dev/null
+			done
+			sleep 1
+			i=$((i + 1))
+		done
+		wait "$pid"
+	' _ "$PROG" "$config_dir"
 	procd_set_param respawn 3600 5 5
 	procd_set_param stderr 1
 	[ "$logger_enabled" -eq 1 ] && procd_set_param stdout 1
@@ -73,6 +112,10 @@ stop_service() {
 	# Write before stopping: maintenance must never race with a cron recovery.
 	umask 077
 	: > "$STOP_MARKER"
+	local config_dir
+	config_load lucky
+	config_get config_dir "@lucky[0]" configdir "$DEFAULT_CONFIG_DIR"
+	validate_config_dir "$config_dir" && fix_config_perms "$config_dir"
 }
 
 watchdog() {
